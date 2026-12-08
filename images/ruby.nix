@@ -2,6 +2,7 @@
 
 let
   rubyPackages = [ pkgs.ruby ];
+  rubyEnv = baseEnv ++ [ "RUBYOPT=-EUTF-8" ];
 in
 {
   name = imageName;
@@ -10,6 +11,6 @@ in
   contents = rubyPackages;
   config = {
     Cmd = [ "/bin/sh" ];
-    Env = baseEnv;
+    Env = rubyEnv;
   };
 }

@@ -3,38 +3,129 @@ name: Publish images
 on:
   push:
     branches: [main]
-    tags: ['v*']
+    tags: ['v26.11.*']
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Stable release tag (v26.11.x)
+        required: true
+        type: string
 
 permissions:
   contents: read
   packages: write
 
 jobs:
-  publish:
+  create-release-tag:
+    if: github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/26.11' || github.ref == 'refs/heads/main')
     runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    outputs:
+      sha: ${{ steps.tag.outputs.sha }}
+      tag: ${{ steps.tag.outputs.tag }}
     steps:
-      - name: Validate release tag
-        if: github.ref_type == 'tag'
+      - uses: actions/checkout@v6
+        with:
+          ref: '26.11'
+      - name: Tag the 26.11 branch tip
+        id: tag
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
         run: |
-          if [[ ! "$GITHUB_REF_NAME" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
-            echo "Expected a release tag in vX.Y.Z format."
+          if [[ ! "$RELEASE_TAG" =~ ^v26\.11\.(0|[1-9][0-9]*)$ ]]; then
+            echo "Expected v26.11.x."
             exit 1
           fi
-      - uses: actions/checkout@v4
+          sha=$(git rev-parse HEAD)
+          git push origin "${sha}:refs/tags/$RELEASE_TAG"
+          printf 'sha=%s\ntag=%s\n' "$sha" "$RELEASE_TAG" >> "$GITHUB_OUTPUT"
+
+  prepare:
+    needs: create-release-tag
+    if: ${{ !cancelled() && (needs.create-release-tag.result == 'success' || (github.event_name == 'push' && needs.create-release-tag.result == 'skipped')) }}
+    runs-on: ubuntu-24.04
+    outputs:
+      line: ${{ steps.line.outputs.line }}
+      version: ${{ steps.line.outputs.version }}
+      sha: ${{ steps.line.outputs.sha }}
+      package_prefix: ${{ steps.line.outputs.package_prefix }}
+      shell: ${{ steps.line.outputs.shell }}
+      suffix: ${{ steps.line.outputs.suffix }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.create-release-tag.outputs.sha || github.sha }}
+          fetch-depth: 0
+      - name: Select release line
+        id: line
+        env:
+          CREATED_TAG: ${{ needs.create-release-tag.outputs.tag }}
+        run: |
+          line=latest
+          version=
+          package_prefix=
+          shell=default
+          suffix=
+          if [[ "$GITHUB_REF_TYPE" == tag || -n "$CREATED_TAG" ]]; then
+            release_tag="${CREATED_TAG:-$GITHUB_REF_NAME}"
+            if [[ ! "$release_tag" =~ ^v26\.11\.(0|[1-9][0-9]*)$ ]]; then
+              echo "Expected v26.11.x for the stable line."
+              exit 1
+            fi
+            if ! git merge-base --is-ancestor HEAD refs/remotes/origin/26.11; then
+              echo "The release commit must belong to the 26.11 branch."
+              exit 1
+            fi
+            line=stable
+            version="${release_tag#v}"
+            package_prefix=stable-
+            shell=stable
+            suffix="-$version"
+          fi
+          {
+            printf 'package_prefix=%s\n' "$package_prefix"
+            printf 'shell=%s\n' "$shell"
+            printf 'suffix=%s\n' "$suffix"
+            printf 'line=%s\nversion=%s\nsha=%s\n' "$line" "$version" "$(git rev-parse HEAD)"
+          } >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: prepare
+    # Push events intentionally skip create-release-tag.
+    if: ${{ !cancelled() && needs.prepare.result == 'success' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
       - uses: cachix/install-nix-action@v31
       - name: Build and verify images
+        env:
+          PACKAGE_PREFIX: ${{ needs.prepare.outputs.package_prefix }}
+          IMAGE_ARCH: ${{ matrix.arch }}
         run: |
-          nix build .#base --out-link result-base
-          nix build .#ruby --out-link result-ruby
-          nix build .#rails --out-link result-rails
-          docker load -i result-base
-          docker load -i result-ruby
-          docker load -i result-rails
-          for tag in latest ruby rails; do
-            docker run --rm "nix-based-container-image-sample:$tag" sh -ec '
+          mkdir -p "images-out/$IMAGE_ARCH"
+          for variant in base ruby rails socat; do
+            nix build ".#$PACKAGE_PREFIX$variant" --out-link "result-$variant"
+            docker load -i "result-$variant"
+            cp -L "result-$variant" "images-out/$IMAGE_ARCH/$variant.tar.gz"
+          done
+          for tag in latest ruby rails socat; do
+            image="nix-based-container-image-sample:$tag"
+            test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image")" = "linux/$IMAGE_ARCH"
+            docker run --rm "$image" sh -ec '
               test -s "$SSL_CERT_FILE"
               test -w /tmp
-              curl --version
+              curl --version | grep -F "OpenSSL/"
             '
           done
           docker run --rm nix-based-container-image-sample:ruby sh -ec '
@@ -42,46 +133,217 @@ jobs:
             gem --version
           '
           docker run --rm nix-based-container-image-sample:rails sh -ec '
+            cd /
+            test ! -e /bin/rails
             rails --version
             ruby -rrails -e "puts Rails.version"
           '
+          docker run --rm -i -e LC_ALL=C nix-based-container-image-sample:rails sh -eu <<'SH'
+          cd "$(mktemp -d)"
+          mkdir bin
+          cat > bin/rails <<'RUBY'
+          # 日本語を含む Rails 起動スクリプト
+          APP_PATH = "config/application"
+          puts "rails app loader ok"
+          RUBY
+          test "$(rails --version)" = "rails app loader ok"
+          SH
+          docker run --rm nix-based-container-image-sample:socat socat -V
+          output=$(printf '%s\n' 'socat relay ok' | docker run --rm -i nix-based-container-image-sample:socat socat -u STDIN STDOUT)
+          test "$output" = 'socat relay ok'
       - name: Generate SBOM and scan for vulnerabilities
+        env:
+          SCAN_SHELL: ${{ needs.prepare.outputs.shell }}
+          IMAGE_ARCH: ${{ matrix.arch }}
         run: |
-          for tag in latest ruby rails; do
-            report_dir="reports/$tag"
+          for tag in latest ruby rails socat; do
+            report_dir="reports/$IMAGE_ARCH/$tag"
             mkdir -p "$report_dir"
-            nix develop -c syft "docker:nix-based-container-image-sample:$tag" \
+            nix develop ".#$SCAN_SHELL" -c syft "docker:nix-based-container-image-sample:$tag" \
               -o "syft-json=$report_dir/sbom.syft.json" \
               -o "spdx-json=$report_dir/sbom.spdx.json"
             jq -e 'any(.artifacts[]; .type == "nix" and .name == "busybox")' "$report_dir/sbom.syft.json"
-            nix develop -c grype "sbom:$report_dir/sbom.syft.json" -o json > "$report_dir/vulnerabilities.json"
+            nix develop ".#$SCAN_SHELL" -c grype "sbom:$report_dir/sbom.syft.json" -o json > "$report_dir/vulnerabilities.json"
             jq '.matches | group_by(.vulnerability.severity) | map({severity: .[0].vulnerability.severity, count: length})' "$report_dir/vulnerabilities.json"
           done
       - name: Upload reports
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
-          name: image-reports
+          name: image-reports-${{ matrix.arch }}
           path: reports/
-      - name: Push to GHCR
+          if-no-files-found: error
+          overwrite: true
+      - name: Upload image archives
+        uses: actions/upload-artifact@v6
+        with:
+          name: image-archives-${{ matrix.arch }}
+          path: images-out/
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 3
+          compression-level: 0
+
+  publish:
+    needs: [prepare, build]
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.build.result == 'success' }}
+    runs-on: ubuntu-24.04
+    concurrency:
+      group: publish-images-${{ needs.prepare.outputs.line }}-${{ needs.prepare.outputs.version }}
+      queue: max
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          pattern: image-archives-*
+          path: images-out
+          merge-multiple: true
+      - name: Publish multi-platform tags
+        shell: bash
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_SUFFIX: ${{ needs.prepare.outputs.suffix }}
         run: |
-          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          for variant in base ruby rails; do
+          printf '%s\n' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          repository="ghcr.io/${GITHUB_REPOSITORY,,}"
+          stage="build-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          retry_registry() {
+            local delay
+            for delay in 1 2 4 8 16 32; do
+              if "$@"; then return 0; fi
+              sleep "$delay"
+            done
+            "$@"
+          }
+          verify_platforms() {
+            docker buildx imagetools inspect --raw "$1" |
+              jq -e '([.manifests[].platform | select(.os == "linux") | .architecture] | sort) == ["amd64", "arm64"]'
+          }
+          for variant in base ruby rails socat; do
             local_tag="$variant"
-            if [[ "$variant" == base ]]; then
-              local_tag=latest
+            if [[ "$variant" == base ]]; then local_tag=latest; fi
+            sources=()
+            for arch in amd64 arm64; do
+              docker load -i "images-out/$arch/$variant.tar.gz"
+              image="$repository:$stage-$variant-$arch"
+              docker tag "nix-based-container-image-sample:$local_tag" "$image"
+              push_log=$(mktemp)
+              docker push "$image" | tee "$push_log"
+              digest=$(awk '$2 == "digest:" { print $3 }' "$push_log" | tail -n 1)
+              rm "$push_log"
+              if [[ ! "$digest" =~ ^sha256:[[:xdigit:]]{64}$ ]]; then
+                echo "No manifest digest returned for $image." >&2
+                exit 1
+              fi
+              source="$repository@$digest"
+              retry_registry docker buildx imagetools inspect --raw "$source" >/dev/null
+              sources+=("$source")
+              docker image rm "$image" "nix-based-container-image-sample:$local_tag"
+            done
+            image="$repository:$variant$TAG_SUFFIX"
+            tags=(--tag "$image")
+            if [[ "$variant" == base && -z "$TAG_SUFFIX" ]]; then
+              tags+=(--tag "$repository:latest")
             fi
-            publish_tag="$variant"
-            if [[ "$GITHUB_REF_TYPE" == tag ]]; then
-              publish_tag="$variant-${GITHUB_REF_NAME#v}"
+            retry_registry docker buildx imagetools create "${tags[@]}" "${sources[@]}"
+            retry_registry verify_platforms "$image"
+            if [[ "$variant" == base && -z "$TAG_SUFFIX" ]]; then
+              retry_registry verify_platforms "$repository:latest"
             fi
-            image="ghcr.io/${GITHUB_REPOSITORY,,}:$publish_tag"
-            docker tag "nix-based-container-image-sample:$local_tag" "$image"
-            docker push "$image"
           done
-          if [[ "$GITHUB_REF_TYPE" == branch ]]; then
-            image="ghcr.io/${GITHUB_REPOSITORY,,}:latest"
-            docker tag nix-based-container-image-sample:latest "$image"
-            docker push "$image"
+
+  publish-reports:
+    needs: [prepare, publish]
+    if: ${{ !cancelled() && needs.prepare.result == 'success' && needs.publish.result == 'success' }}
+    runs-on: ubuntu-24.04
+    concurrency:
+      group: report-pages
+      queue: max
+    env:
+      PAGES_ARTIFACT_NAME: github-pages-${{ github.run_attempt }}
+    permissions:
+      contents: write
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url || steps.deployment_retry.outputs.page_url }}
+    steps:
+      - name: Check GitHub Pages configuration
+        uses: actions/configure-pages@v5
+      - uses: actions/checkout@v6
+      - name: Download amd64 and arm64 reports
+        uses: actions/download-artifact@v7
+        with:
+          pattern: image-reports-*
+          path: incoming-reports
+          merge-multiple: true
+      - name: Check report files
+        run: |
+          for arch in amd64 arm64; do
+            for tag in latest ruby rails socat; do
+              for report in sbom.spdx.json sbom.syft.json vulnerabilities.json; do
+                path="incoming-reports/$arch/$tag/$report"
+                if [[ ! -s "$path" ]]; then
+                  echo "::error::Missing or empty report file: $path"
+                  exit 1
+                fi
+              done
+            done
+          done
+      - name: Render and commit report snapshots
+        id: snapshots
+        env:
+          REPORT_LINE: ${{ needs.prepare.outputs.line }}
+          REPORT_VERSION: ${{ needs.prepare.outputs.version }}
+          REPORT_SHA: ${{ needs.prepare.outputs.sha }}
+        run: |
+          if git ls-remote --exit-code origin refs/heads/report-data > /dev/null; then
+            git fetch origin refs/heads/report-data
+            git worktree add --detach site FETCH_HEAD
+          else
+            status=$?
+            if [[ "$status" != 2 ]]; then exit "$status"; fi
+            git worktree add --detach site HEAD
+            git -C site switch --orphan report-data
           fi
+          python3 scripts/render-reports.py site incoming-reports
+          git -C site add -A
+          if ! git -C site diff --cached --quiet; then
+            git -C site -c user.name=github-actions -c user.email=41898282+github-actions[bot]@users.noreply.github.com commit -m "Update published reports"
+            printf 'commit=%s\n' "$(git -C site rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Push report-data
+        if: steps.snapshots.outputs.commit != ''
+        env:
+          REPORT_COMMIT: ${{ steps.snapshots.outputs.commit }}
+        # Use the checkout where actions/checkout configured Git credentials.
+        run: git push origin "${REPORT_COMMIT}:refs/heads/report-data"
+      - name: Upload Pages site
+        id: pages_upload
+        uses: actions/upload-pages-artifact@v5
+        with:
+          name: ${{ env.PAGES_ARTIFACT_NAME }}
+          path: site
+      - name: Check Pages artifact ID
+        env:
+          PAGES_ARTIFACT_ID: ${{ steps.pages_upload.outputs.artifact_id }}
+        run: |
+          if [[ ! "$PAGES_ARTIFACT_ID" =~ ^[0-9]+$ ]]; then
+            echo "::error::Pages upload did not return an artifact ID for $PAGES_ARTIFACT_NAME."
+            exit 1
+          fi
+          printf 'Pages artifact %s (ID %s)\n' "$PAGES_ARTIFACT_NAME" "$PAGES_ARTIFACT_ID"
+      - name: Deploy report page
+        id: deployment
+        continue-on-error: true
+        uses: actions/deploy-pages@v5
+        with:
+          artifact_name: ${{ env.PAGES_ARTIFACT_NAME }}
+      - name: Wait for the Pages artifact to become visible
+        if: steps.deployment.outcome == 'failure'
+        run: sleep 60
+      - name: Retry Pages deployment
+        id: deployment_retry
+        if: steps.deployment.outcome == 'failure'
+        uses: actions/deploy-pages@v5
+        with:
+          artifact_name: ${{ env.PAGES_ARTIFACT_NAME }}

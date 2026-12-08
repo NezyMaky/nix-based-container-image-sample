@@ -1,32 +1,53 @@
 {
-  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
+  inputs.nixpkgs.url = "https://channels.nixos.org/nixos-unstable/nixexprs.tar.zst";
+  inputs.nixpkgs-stable.url = "https://channels.nixos.org/nixos-26.11/nixexprs.tar.zst";
 
-  outputs = { nixpkgs, ... }:
+  outputs = { nixpkgs, nixpkgs-stable, ... }:
     let
-      system = "x86_64-linux";
-      pkgs = nixpkgs.legacyPackages.${system};
+      systems = [ "x86_64-linux" "aarch64-linux" ];
       imageName = "nix-based-container-image-sample";
-      base = import ./images/base.nix { inherit pkgs imageName; };
-      baseImage = pkgs.dockerTools.buildLayeredImage base;
-      baseEnv = base.config.Env;
-      ruby = import ./images/ruby.nix {
-        inherit pkgs imageName baseImage baseEnv;
-      };
-      rubyImage = pkgs.dockerTools.buildLayeredImage ruby;
-      rubyEnv = ruby.config.Env;
-    in
-    {
-      packages.${system} = {
-        default = baseImage;
-        base = baseImage;
-        ruby = rubyImage;
-        rails = pkgs.dockerTools.buildLayeredImage (import ./images/rails.nix {
-          inherit pkgs imageName rubyImage rubyEnv;
-        });
-      };
-
-      devShells.${system}.default = pkgs.mkShell {
+      makeImages = pkgs:
+        let
+          base = import ./images/base.nix { inherit pkgs imageName; };
+          baseImage = pkgs.dockerTools.buildLayeredImage base;
+          baseEnv = base.config.Env;
+          ruby = import ./images/ruby.nix {
+            inherit pkgs imageName baseImage baseEnv;
+          };
+          rubyImage = pkgs.dockerTools.buildLayeredImage ruby;
+          rubyEnv = ruby.config.Env;
+        in
+        {
+          base = baseImage;
+          ruby = rubyImage;
+          rails = pkgs.dockerTools.buildLayeredImage (import ./images/rails.nix {
+            inherit pkgs imageName rubyImage rubyEnv;
+          });
+          socat = pkgs.dockerTools.buildLayeredImage (import ./images/socat.nix {
+            inherit pkgs imageName baseImage baseEnv;
+          });
+        };
+      scanShell = pkgs: pkgs.mkShell {
         packages = [ pkgs.syft pkgs.grype ];
       };
+    in
+    {
+      packages = nixpkgs.lib.genAttrs systems (system:
+        let
+          unstableImages = makeImages nixpkgs.legacyPackages.${system};
+          stableImages = makeImages nixpkgs-stable.legacyPackages.${system};
+        in
+        unstableImages // {
+          default = unstableImages.base;
+          stable-base = stableImages.base;
+          stable-ruby = stableImages.ruby;
+          stable-rails = stableImages.rails;
+          stable-socat = stableImages.socat;
+        });
+
+      devShells = nixpkgs.lib.genAttrs systems (system: {
+        default = scanShell nixpkgs.legacyPackages.${system};
+        stable = scanShell nixpkgs-stable.legacyPackages.${system};
+      });
     };
 }
